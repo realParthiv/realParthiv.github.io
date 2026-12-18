@@ -1,35 +1,44 @@
 ---
 title: Prosody
-stack: [Django, Next.js, RoBERTa, PyTorch, MCP, Celery, Jira, ClickUp]
+stack: [Django, Next.js, Celery, Redis, MySQL, RoBERTa, Jira, ClickUp]
 year: 2026
 status: "VERIFIED — LIVE"
 url: "https://prosody.co.in"
-summary: "A tool that turns meeting transcripts into Jira and ClickUp tickets, tracking where the conversation got tense and confirming names before it files anything."
+summary: "Turns Zoom, Microsoft Teams and Google Meet transcripts into complete Jira and ClickUp tickets that a person confirms before they're created. No bot joins the call."
 featured: true
 order: 0
 ---
-# Eliminating Meeting Entropy and Action Item Ambiguity
+# Meetings decide the work. The tickets should say the same thing.
 
-During engineering and product alignment meetings, critical decisions and task commitments are frequently spoken verbally. Traditional transcription tools generate passive, flat text summaries that lack contextual reasoning, fail to detect underlying team tension, and cannot reliably map spoken names (e.g., *"Hey Alex, can you look into this?"*) to real employee user accounts in issue trackers like Jira or ClickUp. Pushing raw AI guesses directly into enterprise tools creates noisy, misassigned tickets.
+Engineering and product meetings are where work gets decided, and the tracker is where it gets done. In between, things get lost: a ticket that's never written, one written for the wrong person, or one missing the detail that mattered. Tools that push raw AI action items straight into Jira make it worse, filling backlogs with tickets nobody checked.
 
-**Prosody** was engineered as an intelligent meeting action execution platform. It transforms unstructured B2B meeting conversations into verified, executed work in Jira and ClickUp while detecting emotional friction line-by-line.
+**[Prosody](https://prosody.co.in)** closes that gap. Upload the transcript your meeting tool already made, and Prosody drafts every follow-up as a complete ticket. A person on the team reviews each one, confirms who it's really for, and only then is it created.
 
-## 3D Emotion Modeling (Valence-Arousal-Dominance)
+## What it does
 
-Standard sentiment analysis reduces dialogue to simple positive/negative binary states. Prosody implements a continuous 3D emotion model powered by a custom **RoBERTa regressor** fine-tuned on the **EmoBank** dataset, trained against a Concordance Correlation Coefficient (CCC) loss rather than plain MSE — the latter lets a model collapse to predicting the dataset mean and still look accurate. Predictions are post-hoc calibrated, and the label set's own noise ceiling is reported alongside model performance rather than glossed over.
+1. **Upload the transcript**: a `.vtt` file from Zoom or Microsoft Teams, or the Google Meet transcript downloaded from Google Docs. No bot joins the call and nothing records it.
+2. **Review the drafts**: each follow-up arrives as a full ticket for [Jira](https://prosody.co.in/for-jira) or [ClickUp](https://prosody.co.in/for-clickup), with assignee, priority, due date, sprint, epic and story points, and the assignee matched to a real account in that tracker.
+3. **Confirm**: nothing reaches the tracker until a person says yes. Every confirmation, edit or rejection is recorded, so the team can see how often the drafts were right.
+4. **Follow through**: each ticket's live status from the tracker shows next to the meeting it came from, so "did this meeting turn into work?" has an answer.
 
-For every line of dialogue ingested from Zoom (`.vtt`) or Microsoft Teams (`.docx`/`.txt`), the model predicts continuous metrics for **Valence** (sentiment), **Arousal** (calm vs. tense), and **Dominance** (assertive vs. submissive). This allows the platform to visually map segment-level emotional timelines and highlight high-tension meeting moments (`arousal >= 0.65` and `valence <= 0.35`).
+There's a [full example meeting](https://prosody.co.in/sample) on the site that walks through all four steps without signing up.
 
-## Claude AI & Model Context Protocol (MCP) Integration
+## A tone timeline for every meeting
 
-The extraction layer relies on Anthropic's **Claude API** orchestrating over a custom **Model Context Protocol (MCP)** server via Server-Sent Events (SSE). 
+Alongside the tickets, Prosody scores each line of the meeting for **valence, arousal and dominance**, using a RoBERTa regressor fine-tuned on the EmoBank dataset. Training used a Concordance Correlation Coefficient loss rather than plain MSE, because MSE lets a model collapse towards the dataset mean and still look accurate, and the label set's own noise ceiling is reported next to the model's scores instead of being glossed over. What the scores do and don't mean is written up on [the emotion model page](https://prosody.co.in/emotion-model).
 
-Instead of passing massive, unstructured prompt context, Claude queries dedicated MCP tools (`get_segment_by_time`, `find_tense_moment`, `get_speaker_sentiment_summary`) to analyze transcripts alongside emotion scores. It drafts structured action items with self-reported confidence scores (0.000–1.000) and priority ranks based on emotional urgency.
+## The engineering that made it hold up
 
-## Human-in-the-Loop & Resilient Dispatch
+**Multi-tenant from day one.** Every query is scoped to its company, and one Jira site or ClickUp workspace can belong to only one Prosody workspace, a rule that came from real use rather than a spec. When a team's Jira site is replaced, the old one is kept as read-only history instead of being mixed into the new one.
 
-To guarantee zero misassigned tickets, Prosody provides a human-in-the-loop verification modal where team leads resolve drafted names against live project directories fetched via OAuth from Jira Cloud or ClickUp.
+**Ticket creation that never doubles up.** Tickets are created asynchronously with Celery and Redis. Creation is idempotent, so a retry after a timeout finds the ticket that already exists instead of filing it twice. Every outbound call to Jira or ClickUp goes through a per-company circuit breaker with timeouts, and tracker tokens are encrypted at rest.
 
-Once confirmed, tickets are dispatched asynchronously via **Celery** and **Redis**. The integration layer is protected by per-tenant circuit breakers (`pybreaker`), exponential retry mechanisms (`tenacity`), and token-level Fernet encryption at rest (`django-cryptography`). Every confirmation or rejection feeds into a prediction feedback loop, powering company-wide analytics on AI accuracy and team workload distribution.
+**Real Jira configurations, not just the sandbox.** Customer projects have their own issue types, required custom fields, Scrum and Kanban boards, and team-managed quirks. Prosody reads each project's real setup so a confirmed ticket goes through on the first try, and asks only for what the meeting didn't say.
 
-Multi-tenancy is enforced at the database level rather than patched on in application logic, so company-scoped isolation holds even under concurrent load. Prosody runs in production on a shared Oracle Cloud (ARM/Ampere) VM alongside an unrelated app, with its own database, its own Redis logical DB, and namespaced systemd services, nginx site, and TLS certs, so the two deployments can't interfere with each other.
+**Live status, pushed rather than polled.** Ticket changes arrive through Jira and ClickUp webhooks, with a scheduled reconciliation as a safety net because neither platform guarantees delivery, and are pushed to open browser tabs in real time. The first real Jira delivery showed that its OAuth webhooks authenticate differently from what the general documentation describes, which only a live test could catch.
+
+**Strict about its input.** Prosody accepts only the standard transcript exports from Zoom, Teams and Google Meet, and refuses edited or hand-written files with a plain message, so every ticket traces back to something someone actually said.
+
+**Hardened in public.** Rate limits on every endpoint, login lockout, private transcript storage, a [security page](https://prosody.co.in/security) that states exactly what Prosody can and can't do in each tracker, and a third-party audit whose findings were fixed one commit at a time.
+
+Prosody runs in production on an Oracle Cloud ARM VM, alongside an unrelated app, with its own database, Redis logical DB, systemd services, nginx site and TLS certificates, so neither deployment can affect the other.
